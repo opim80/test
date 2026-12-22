@@ -1,8 +1,5 @@
 --!nocheck
--- ==============================================================================
--- BRIDGER HUB • DEPTH & MOTION SCRIPT UI LIBRARY (v4.6 PRO)
--- Native Active/Draggable Dragging • Strict Layout Bounds • Complete Script Controls
--- ==============================================================================
+
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
