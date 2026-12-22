@@ -4,14 +4,16 @@
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local TextService = game:GetService("TextService")
 local CoreGui = game:GetService("CoreGui")
 local HttpService = game:GetService("HttpService")
 
 local LP = Players.LocalPlayer or Players:GetPlayers()[1]
 
 local Library = {
-    Version = "4.6.0",
+    Version = "4.6.1",
     Windows = {},
+    WindowCount = 0,
     ActiveWindow = nil,
     Flags = {},
     RegisteredControls = {},
@@ -23,9 +25,23 @@ local Library = {
 local function getMountTarget()
     local target = nil
     pcall(function() target = gethui and gethui() end)
-    if not target then pcall(function() target = CoreGui end) end
-    if not target and LP then target = LP:FindFirstChild("PlayerGui") end
+    if not target then
+        -- Referencing CoreGui always works; only parenting into it shows whether we have access
+        pcall(function()
+            local probe = Instance.new("Folder")
+            probe.Parent = CoreGui
+            probe:Destroy()
+            target = CoreGui
+        end)
+    end
+    if not target and LP then target = LP:WaitForChild("PlayerGui", 10) end
     return target
+end
+
+-- Runs a user callback without letting its error break the UI, but reports it
+local function runCallback(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then warn("[UI Library] callback error: " .. tostring(err)) end
 end
 
 -- ==============================================================================
@@ -128,7 +144,7 @@ local function addUIShadow(parent, props)
         return shadow
     end
 
-    -- 9-Slice Fallback (moves along with Draggable = true)
+    -- 9-Slice Fallback (moves along with its parent)
     local s = mk("ImageLabel", {
         Name = "ShadowFallback",
         AnchorPoint = Vector2.new(0.5, 0.5),
@@ -151,6 +167,10 @@ end
 function Library:InitNotificationStack()
     if self.NotifyStack and self.NotifyStack.Parent then return end
     local mount = getMountTarget()
+    pcall(function()
+        local existing = mount:FindFirstChild("BW_Notifications")
+        if existing then existing:Destroy() end
+    end)
     local notifGui = mk("ScreenGui", {
         Name = "BW_Notifications",
         ResetOnSpawn = false,
@@ -176,7 +196,7 @@ end
 function Library:Notify(props)
     props = props or {}
     local title = props.Title or "NOTIFICATION"
-    local content = props.Content or ""
+    local content = tostring(props.Content or "")
     local duration = props.Duration or 3.5
     local nType = string.lower(props.Type or "info")
 
@@ -191,12 +211,20 @@ function Library:Notify(props)
 
     self:InitNotificationStack()
 
+    -- Grow with wrapped content (276 = 300 wide stack minus 24 text margin)
+    local textHeight = math.max(18, TextService:GetTextSize(content, 10, Enum.Font.GothamMedium, Vector2.new(276, 1000)).Y)
+
+    -- The list layout owns the holder's position, so the item inside it is free to animate
+    local holder = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 36 + textHeight),
+        BackgroundTransparency = 1,
+    }, self.NotifyStack)
     local item = mk("Frame", {
-        Size = UDim2.new(1, 0, 0, 54),
+        Size = UDim2.fromScale(1, 1),
         Position = UDim2.fromOffset(80, 0),
         BackgroundColor3 = Color3.fromRGB(16, 19, 26),
         ClipsDescendants = true,
-    }, self.NotifyStack)
+    }, holder)
     corner(item, 6)
     surfaceLight(item, Color3.fromRGB(24, 29, 40), Color3.fromRGB(14, 16, 22), 90)
     beveledStroke(item, Color3.fromRGB(75, 90, 120), Color3.fromRGB(20, 24, 32), 1)
@@ -223,7 +251,7 @@ function Library:Notify(props)
     mk("TextLabel", {
         BackgroundTransparency = 1,
         Position = UDim2.fromOffset(14, 24),
-        Size = UDim2.new(1, -24, 0, 18),
+        Size = UDim2.new(1, -24, 0, textHeight),
         Font = Enum.Font.GothamMedium,
         Text = content,
         TextColor3 = Color3.fromRGB(156, 163, 175),
@@ -251,11 +279,10 @@ function Library:Notify(props)
     task.delay(duration, function()
         if not item or not item.Parent then return end
         local fadeOut = TweenService:Create(item, TweenInfo.new(0.2, Enum.EasingStyle.Quart, Enum.EasingDirection.In), {
-            Position = UDim2.fromOffset(60, 0),
-            BackgroundTransparency = 1
+            Position = UDim2.new(1, 40, 0, 0)
         })
         fadeOut:Play()
-        fadeOut.Completed:Connect(function() item:Destroy() end)
+        fadeOut.Completed:Connect(function() holder:Destroy() end)
     end)
 end
 
@@ -267,12 +294,14 @@ function Library:CreateWindow(config)
     local titleText = config.Title or "BRIDGER HUB"
     local subTitleText = config.SubTitle or "v4.6 PRO"
     local winSize = config.Size or UDim2.fromOffset(590, 440)
-    local toggleKey = config.ToggleKey or Enum.KeyCode.RightControl
+    local toggleKey = config.ToggleKey
+    if toggleKey == nil then toggleKey = Enum.KeyCode.RightControl end -- pass false for no key
     local accentCol = config.AccentColor or self.Accent
     self.Accent = accentCol
 
     local mount = getMountTarget()
-    local guiName = "BW_Window_" .. tostring(#self.Windows + 1)
+    self.WindowCount = self.WindowCount + 1
+    local guiName = "BW_Window_" .. tostring(self.WindowCount)
     pcall(function()
         local existing = mount:FindFirstChild(guiName)
         if existing then existing:Destroy() end
@@ -285,15 +314,25 @@ function Library:CreateWindow(config)
         DisplayOrder = 50,
     }, mount)
 
-    -- Window Frame (Active = true & Draggable = true)
+    -- Global input connections outlive the GUI unless they are dropped with it
+    local connections = {}
+    local function trackConnection(conn)
+        table.insert(connections, conn)
+        return conn
+    end
+    gui.Destroying:Connect(function()
+        for _, conn in ipairs(connections) do conn:Disconnect() end
+        table.clear(connections)
+    end)
+
+    -- Window Frame (dragged by its title bar; anchored at the top so minimizing keeps the bar in place)
     local window = mk("Frame", {
         Name = "MainWindow",
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.new(0.5, 0, 0.5, 0),
+        AnchorPoint = Vector2.new(0.5, 0),
+        Position = UDim2.new(0.5, 0, 0.5 - winSize.Y.Scale / 2, -winSize.Y.Offset / 2),
         Size = winSize,
         BackgroundColor3 = Color3.fromRGB(14, 16, 22),
         Active = true,
-        Draggable = true,
         ClipsDescendants = false,
         ZIndex = 1,
     }, gui)
@@ -307,8 +346,25 @@ function Library:CreateWindow(config)
     local titleBar = mk("Frame", {
         Size = UDim2.new(1, 0, 0, 42),
         BackgroundTransparency = 1,
+        Active = true,
         ZIndex = 2,
     }, window)
+
+    local dragInput, dragStart, dragOrigin
+    titleBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput, dragStart, dragOrigin = input, input.Position, window.Position
+        end
+    end)
+    trackConnection(UserInputService.InputChanged:Connect(function(input)
+        if dragInput and (input.UserInputType == Enum.UserInputType.MouseMovement or input == dragInput) then
+            local delta = input.Position - dragStart
+            window.Position = UDim2.new(dragOrigin.X.Scale, dragOrigin.X.Offset + delta.X, dragOrigin.Y.Scale, dragOrigin.Y.Offset + delta.Y)
+        end
+    end))
+    trackConnection(UserInputService.InputEnded:Connect(function(input)
+        if dragInput and input.UserInputType == dragInput.UserInputType then dragInput = nil end
+    end))
 
     local titleSeparator = mk("Frame", {
         Position = UDim2.new(0, 0, 1, -1),
@@ -488,15 +544,22 @@ function Library:CreateWindow(config)
         end
     end
 
+    function WindowObj:Destroy()
+        gui:Destroy()
+        local index = table.find(Library.Windows, self)
+        if index then table.remove(Library.Windows, index) end
+        if Library.ActiveWindow == self then Library.ActiveWindow = Library.Windows[#Library.Windows] end
+    end
+
     closeBtn.MouseButton1Click:Connect(function() WindowObj:Toggle(false) end)
     minBtn.MouseButton1Click:Connect(function() WindowObj:Minimize() end)
 
     if toggleKey then
-        UserInputService.InputBegan:Connect(function(input, gpe)
+        trackConnection(UserInputService.InputBegan:Connect(function(input, gpe)
             if not gpe and input.KeyCode == toggleKey then
                 WindowObj:Toggle()
             end
-        end)
+        end))
     end
 
     -- ==========================================================================
@@ -645,9 +708,9 @@ function Library:CreateWindow(config)
 
             local SectionObj = { Card = card }
 
-            local function buildControlHeader(parent, title, desc)
+            local function buildControlHeader(parent, title, desc, reserved)
                 local infoBox = mk("Frame", {
-                    Size = UDim2.new(1, -90, 0, desc and 28 or 16),
+                    Size = UDim2.new(1, -(reserved or 90), 0, desc and 28 or 16),
                     BackgroundTransparency = 1,
                     ZIndex = 5,
                 }, parent)
@@ -745,7 +808,7 @@ function Library:CreateWindow(config)
                         Position = val and UDim2.new(1, -17, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
                     }):Play()
                     TweenService:Create(trackActive, TweenInfo.new(0.18), { BackgroundTransparency = val and 0 or 1 }):Play()
-                    if fireCb then pcall(tCallback, val) end
+                    if fireCb then runCallback(tCallback, val) end
                 end
 
                 trigger.MouseButton1Click:Connect(function()
@@ -819,7 +882,11 @@ function Library:CreateWindow(config)
                 corner(track, 3)
                 sunkenStroke(track, 1)
 
-                local initPct = (sDefault - sMin) / (sMax - sMin)
+                local sRange = sMax - sMin
+                local function toPct(val)
+                    return sRange ~= 0 and (val - sMin) / sRange or 0
+                end
+                local initPct = toPct(sDefault)
                 local fill = mk("Frame", {
                     Size = UDim2.new(initPct, 0, 1, 0),
                     BackgroundColor3 = accentCol,
@@ -845,18 +912,22 @@ function Library:CreateWindow(config)
                     val = math.round(val * factor) / factor
                     SliderControl.Value = val
 
-                    local pct = (val - sMin) / (sMax - sMin)
+                    local pct = toPct(val)
                     TweenService:Create(fill, TweenInfo.new(0.08, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
                         Size = UDim2.new(pct, 0, 1, 0)
                     }):Play()
                     valBox.Text = tostring(val) .. sSuffix
 
                     if sFlag then Library.Flags[sFlag] = val end
-                    if fireCb then pcall(sCallback, val) end
+                    if fireCb then runCallback(sCallback, val) end
                 end
 
                 valBox.FocusLost:Connect(function()
-                    local clean = string.gsub(valBox.Text, "[^%d%.%-]", "")
+                    local typed = valBox.Text
+                    if sSuffix ~= "" and string.sub(typed, -#sSuffix) == sSuffix then
+                        typed = string.sub(typed, 1, -#sSuffix - 1) -- a suffix may contain digits
+                    end
+                    local clean = string.gsub(typed, "[^%d%.%-]", "")
                     local num = tonumber(clean)
                     if num then
                         setSlider(num, true)
@@ -881,16 +952,16 @@ function Library:CreateWindow(config)
                         updateFromInput(input)
                     end
                 end)
-                UserInputService.InputEnded:Connect(function(input)
+                trackConnection(UserInputService.InputEnded:Connect(function(input)
                     if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
                         isDragging = false
                     end
-                end)
-                UserInputService.InputChanged:Connect(function(input)
+                end))
+                trackConnection(UserInputService.InputChanged:Connect(function(input)
                     if isDragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
                         updateFromInput(input)
                     end
-                end)
+                end))
 
                 function SliderControl:Set(val, fireCb)
                     setSlider(val, fireCb ~= false)
@@ -938,7 +1009,7 @@ function Library:CreateWindow(config)
                 }, row)
                 mk("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, topHeader)
 
-                local info = buildControlHeader(topHeader, dTitle, dDesc)
+                local info = buildControlHeader(topHeader, dTitle, dDesc, 120)
                 info.AnchorPoint = Vector2.new(0, 0.5)
                 info.Position = UDim2.new(0, 0, 0.5, 0)
 
@@ -994,19 +1065,38 @@ function Library:CreateWindow(config)
                     Open = false,
                 }
 
-                if isMulti then
-                    if type(dDefault) == "table" then
-                        for _, itm in ipairs(dDefault) do DropdownControl.Value[itm] = true end
+                -- Map a value to the real item, so numbers survive tostring/JSON round trips
+                local function resolveItem(val)
+                    for _, itm in ipairs(DropdownControl.Items) do
+                        if itm == val or tostring(itm) == tostring(val) then return itm end
                     end
-                else
-                    DropdownControl.Value = tostring(dDefault)
+                    return val
                 end
+
+                -- Multi accepts a list { "A", "B" }, a map { A = true } (what Get and configs hold) or one item
+                local function normalize(val)
+                    if not isMulti then return val == nil and "" or resolveItem(val) end
+                    local selected = {}
+                    if type(val) == "table" then
+                        for k, v in pairs(val) do
+                            if type(v) == "boolean" then
+                                if v then selected[resolveItem(k)] = true end
+                            else
+                                selected[resolveItem(v)] = true
+                            end
+                        end
+                    elseif val ~= nil then
+                        selected[resolveItem(val)] = true
+                    end
+                    return selected
+                end
+                DropdownControl.Value = normalize(dDefault)
 
                 local function getDisplayText()
                     if isMulti then
                         local selected = {}
                         for _, itm in ipairs(DropdownControl.Items) do
-                            if DropdownControl.Value[itm] then table.insert(selected, itm) end
+                            if DropdownControl.Value[itm] then table.insert(selected, tostring(itm)) end
                         end
                         if #selected == 0 then return "None" end
                         return table.concat(selected, ", ")
@@ -1020,7 +1110,12 @@ function Library:CreateWindow(config)
                     for _, optBtn in ipairs(itemsHolder:GetChildren()) do
                         if optBtn:IsA("TextButton") then
                             local itemName = optBtn.Name
-                            local isSelected = isMulti and (DropdownControl.Value[itemName] == true) or (DropdownControl.Value == itemName)
+                            local isSelected
+                            if isMulti then
+                                isSelected = DropdownControl.Value[resolveItem(itemName)] == true
+                            else
+                                isSelected = tostring(DropdownControl.Value) == itemName
+                            end
                             optBtn.BackgroundColor3 = isSelected and Color3.fromRGB(24, 30, 44) or Color3.fromRGB(14, 17, 23)
                             optBtn.TextLabel.TextColor3 = isSelected and Color3.fromRGB(245, 248, 255) or Color3.fromRGB(130, 145, 170)
                             optBtn.Indicator.Visible = isSelected
@@ -1069,7 +1164,7 @@ function Library:CreateWindow(config)
 
                         opt.MouseButton1Click:Connect(function()
                             if isMulti then
-                                DropdownControl.Value[itm] = not DropdownControl.Value[itm]
+                                DropdownControl.Value[itm] = not DropdownControl.Value[itm] or nil
                             else
                                 DropdownControl.Value = itm
                                 DropdownControl.Open = false
@@ -1078,7 +1173,7 @@ function Library:CreateWindow(config)
                             end
                             refreshVisual()
                             if dFlag then Library.Flags[dFlag] = DropdownControl.Value end
-                            pcall(dCallback, DropdownControl.Value)
+                            runCallback(dCallback, DropdownControl.Value)
                         end)
                     end
                     refreshVisual()
@@ -1091,24 +1186,16 @@ function Library:CreateWindow(config)
                 end)
 
                 function DropdownControl:Set(val, fireCb)
-                    if isMulti and type(val) == "table" then
-                        self.Value = {}
-                        for _, v in ipairs(val) do self.Value[v] = true end
-                    else
-                        self.Value = tostring(val)
-                    end
+                    self.Value = normalize(val)
                     refreshVisual()
                     if dFlag then Library.Flags[dFlag] = self.Value end
-                    if fireCb ~= false then pcall(dCallback, self.Value) end
+                    if fireCb ~= false then runCallback(dCallback, self.Value) end
                 end
 
                 function DropdownControl:SetOptions(newList, newDefault)
                     self.Items = newList or {}
-                    if newDefault ~= nil then
-                        self:Set(newDefault, true)
-                    else
-                        buildList()
-                    end
+                    buildList()
+                    if newDefault ~= nil then self:Set(newDefault, true) end
                 end
 
                 function DropdownControl:Get()
@@ -1154,7 +1241,7 @@ function Library:CreateWindow(config)
                     Size = UDim2.fromOffset(68, 20),
                     BackgroundColor3 = Color3.fromRGB(8, 10, 14),
                     Font = Enum.Font.GothamBold,
-                    Text = kDefault.Name or "None",
+                    Text = kDefault ~= Enum.KeyCode.Unknown and kDefault.Name or "None",
                     TextColor3 = Color3.fromRGB(165, 180, 252),
                     TextSize = 10,
                     AutoButtonColor = false,
@@ -1169,24 +1256,33 @@ function Library:CreateWindow(config)
                     State = false,
                 }
 
+                local function setKey(keyCode)
+                    -- Rebinding while a Hold key is down would otherwise leave it stuck on
+                    if kMode == "Hold" and KeybindControl.State and keyCode ~= KeybindControl.Value then
+                        KeybindControl.State = false
+                        runCallback(kCallback, false)
+                    end
+                    KeybindControl.Value = keyCode
+                    KeybindControl.Binding = false
+                    bindBtn.Text = keyCode ~= Enum.KeyCode.Unknown and keyCode.Name or "None"
+                    bindBtn.TextColor3 = Color3.fromRGB(165, 180, 252)
+                    if kFlag then Library.Flags[kFlag] = keyCode end
+                end
+
                 bindBtn.MouseButton1Click:Connect(function()
                     KeybindControl.Binding = true
                     bindBtn.Text = "..."
                     bindBtn.TextColor3 = Color3.fromRGB(245, 158, 11)
                 end)
 
-                UserInputService.InputBegan:Connect(function(input, gpe)
+                trackConnection(UserInputService.InputBegan:Connect(function(input, gpe)
                     if KeybindControl.Binding then
                         if input.UserInputType == Enum.UserInputType.Keyboard then
                             local chosen = input.KeyCode
                             if chosen == Enum.KeyCode.Escape or chosen == Enum.KeyCode.Backspace then
                                 chosen = Enum.KeyCode.Unknown
                             end
-                            KeybindControl.Value = chosen
-                            KeybindControl.Binding = false
-                            bindBtn.Text = chosen ~= Enum.KeyCode.Unknown and chosen.Name or "None"
-                            bindBtn.TextColor3 = Color3.fromRGB(165, 180, 252)
-                            if kFlag then Library.Flags[kFlag] = chosen end
+                            setKey(chosen)
                         end
                         return
                     end
@@ -1194,27 +1290,25 @@ function Library:CreateWindow(config)
                     if not gpe and KeybindControl.Value ~= Enum.KeyCode.Unknown and input.KeyCode == KeybindControl.Value then
                         if kMode == "Toggle" then
                             KeybindControl.State = not KeybindControl.State
-                            pcall(kCallback, KeybindControl.State)
+                            runCallback(kCallback, KeybindControl.State)
                         elseif kMode == "Press" then
-                            pcall(kCallback, true)
+                            runCallback(kCallback, true)
                         elseif kMode == "Hold" then
                             KeybindControl.State = true
-                            pcall(kCallback, true)
+                            runCallback(kCallback, true)
                         end
                     end
-                end)
+                end))
 
-                UserInputService.InputEnded:Connect(function(input)
-                    if KeybindControl.Value ~= Enum.KeyCode.Unknown and input.KeyCode == KeybindControl.Value and kMode == "Hold" then
+                trackConnection(UserInputService.InputEnded:Connect(function(input)
+                    if kMode == "Hold" and KeybindControl.State and input.KeyCode == KeybindControl.Value then
                         KeybindControl.State = false
-                        pcall(kCallback, false)
+                        runCallback(kCallback, false)
                     end
-                end)
+                end))
 
                 function KeybindControl:Set(keyCode)
-                    self.Value = keyCode or Enum.KeyCode.Unknown
-                    bindBtn.Text = self.Value.Name or "None"
-                    if kFlag then Library.Flags[kFlag] = self.Value end
+                    setKey(keyCode or Enum.KeyCode.Unknown)
                 end
                 function KeybindControl:Get()
                     return self.Value
@@ -1295,7 +1389,7 @@ function Library:CreateWindow(config)
                     ColorControl.Value = col
                     preview.BackgroundColor3 = col
                     if cFlag then Library.Flags[cFlag] = col end
-                    if fireCb then pcall(cCallback, col) end
+                    if fireCb then runCallback(cCallback, col) end
                 end
 
                 local function buildChannelSlider(channelName, startVal, onChg)
@@ -1326,22 +1420,23 @@ function Library:CreateWindow(config)
 
                     local isDrag = false
                     local function update(input)
+                        if track.AbsoluteSize.X == 0 then return end
                         local pct = math.clamp((input.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
                         fill.Size = UDim2.new(pct, 0, 1, 0)
                         onChg(math.round(pct * 255))
                     end
                     track.InputBegan:Connect(function(input)
-                        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+                        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
                             isDrag = true
                             update(input)
                         end
                     end)
-                    UserInputService.InputEnded:Connect(function(input)
-                        if input.UserInputType == Enum.UserInputType.MouseButton1 then isDrag = false end
-                    end)
-                    UserInputService.InputChanged:Connect(function(input)
-                        if isDrag and input.UserInputType == Enum.UserInputType.MouseMovement then update(input) end
-                    end)
+                    trackConnection(UserInputService.InputEnded:Connect(function(input)
+                        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then isDrag = false end
+                    end))
+                    trackConnection(UserInputService.InputChanged:Connect(function(input)
+                        if isDrag and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then update(input) end
+                    end))
                     return function(newVal)
                         fill.Size = UDim2.new(newVal / 255, 0, 1, 0)
                     end
@@ -1426,7 +1521,7 @@ function Library:CreateWindow(config)
                 sunkenStroke(row, 1)
 
                 mk("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, row)
-                local info = buildControlHeader(row, iTitle, iDesc)
+                local info = buildControlHeader(row, iTitle, iDesc, 120)
                 info.AnchorPoint = Vector2.new(0, 0.5)
                 info.Position = UDim2.new(0, 0, 0.5, 0)
 
@@ -1460,35 +1555,33 @@ function Library:CreateWindow(config)
                     inStroke.Color = Color3.fromRGB(99, 102, 241)
                 end)
 
-                box.FocusLost:Connect(function(enterPressed)
-                    inStroke.Color = Color3.new(1, 1, 1)
-                    local txt = box.Text
-                    if isNumeric then
-                        txt = string.gsub(txt, "[^%d%.%-]", "")
-                        box.Text = txt
-                    end
+                local function clean(txt)
+                    if isNumeric then txt = string.gsub(txt, "[^%d%.%-]", "") end
+                    return txt
+                end
+                local function commit(txt, fireCb)
                     InputControl.Value = txt
+                    if box.Text ~= txt then box.Text = txt end
                     if iFlag then Library.Flags[iFlag] = txt end
-                    pcall(iCallback, txt)
+                    if fireCb then runCallback(iCallback, txt) end
+                end
+
+                box.FocusLost:Connect(function()
+                    inStroke.Color = Color3.new(1, 1, 1)
+                    local txt = clean(box.Text)
+                    -- Live inputs already reported this text while it was typed
+                    commit(txt, isFinished or txt ~= InputControl.Value)
                 end)
 
                 if not isFinished then
                     box:GetPropertyChangedSignal("Text"):Connect(function()
-                        local txt = box.Text
-                        if isNumeric then
-                            txt = string.gsub(txt, "[^%d%.%-]", "")
-                            box.Text = txt
-                        end
-                        InputControl.Value = txt
-                        if iFlag then Library.Flags[iFlag] = txt end
-                        pcall(iCallback, txt)
+                        local txt = clean(box.Text)
+                        commit(txt, txt ~= InputControl.Value)
                     end)
                 end
 
-                function InputControl:Set(val)
-                    self.Value = tostring(val)
-                    box.Text = tostring(val)
-                    if iFlag then Library.Flags[iFlag] = self.Value end
+                function InputControl:Set(val, fireCb)
+                    commit(tostring(val), fireCb == true)
                 end
                 function InputControl:Get()
                     return self.Value
@@ -1539,11 +1632,11 @@ function Library:CreateWindow(config)
                     TweenService:Create(btn, TweenInfo.new(0.1), { Position = UDim2.fromOffset(0, 0) }):Play()
                 end)
                 btn.MouseButton1Click:Connect(function()
-                    pcall(bCallback)
+                    runCallback(bCallback)
                 end)
 
                 return {
-                    Fire = function() pcall(bCallback) end
+                    Fire = function() runCallback(bCallback) end
                 }
             end
 
@@ -1651,25 +1744,37 @@ end
 function Library:LoadConfig(filename)
     if not readfile or not isfile then return false, "file funcs unavailable" end
     if not isfile(filename .. ".json") then return false, "file not found" end
+    local failed = {}
     local ok, res = pcall(function()
         local data = HttpService:JSONDecode(readfile(filename .. ".json"))
         for flag, val in pairs(data) do
             local ctrl = self.RegisteredControls[flag]
             if ctrl then
-                if type(val) == "table" and val.__type == "Color3" then
-                    ctrl:Set(Color3.new(val.r, val.g, val.b), true)
-                elseif type(val) == "table" and val.__type == "EnumItem" then
-                    local name = string.match(val.enum, "Enum%.KeyCode%.(.*)")
-                    if name and Enum.KeyCode[name] then
-                        ctrl:Set(Enum.KeyCode[name])
+                -- One bad value must not stop the rest from loading
+                local applied = pcall(function()
+                    if type(val) == "table" and val.__type == "Color3" then
+                        ctrl:Set(Color3.new(val.r, val.g, val.b), true)
+                    elseif type(val) == "table" and val.__type == "EnumItem" then
+                        ctrl:Set(Enum.KeyCode[string.match(val.enum, "Enum%.KeyCode%.(.*)")])
+                    else
+                        ctrl:Set(val, true)
                     end
-                else
-                    ctrl:Set(val, true)
-                end
+                end)
+                if not applied then table.insert(failed, flag) end
             end
         end
     end)
+    if ok and #failed > 0 then return false, "could not load: " .. table.concat(failed, ", ") end
     return ok, res
+end
+
+-- Removes every window, notification and input connection
+function Library:Destroy()
+    for i = #self.Windows, 1, -1 do self.Windows[i]:Destroy() end
+    if self.NotifyStack and self.NotifyStack.Parent then self.NotifyStack.Parent:Destroy() end
+    self.NotifyStack = nil
+    table.clear(self.Flags)
+    table.clear(self.RegisteredControls)
 end
 
 return Library
